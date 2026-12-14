@@ -117,11 +117,11 @@ $header_text	= "SPACE OPERATIONS TFR $notam";
 echo "Notes from TFR_Detail: $notes\n";
 
 //Check for RLL
-list($rll_launch_name, $rll_url)	= attempt_to_match_launch($conn, $tfr_from, $tfr_to, $tfr_detail);
+list($rll_launch_name, $rll_url, $rll_prefix)	= attempt_to_match_launch($conn, $tfr_from, $tfr_to, $tfr_detail, $tfr_id); //Prefix: "Possibly: " or "Possible backup launch opportunity for "
 if(isset($rll_launch_name) && isset($rll_url))
 {
 	echo "RLL MATCH: $rll_launch_name at $rll_url\n";
-	$notes		.= "\n\nPossibly:$rll_launch_name ($rll_url)";
+	$notes		.= "\n\n$rll_prefix$rll_launch_name ($rll_url)";
 } else
 {
 	$notes		.= "\n\nVisit http://rocketlaunch.live/ to see upcoming launches";

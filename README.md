@@ -7,7 +7,7 @@ hazard areas), renders a map of each one, and posts it to Mastodon and Bluesky.
 |---|---|---|
 | `tfrmonitor.php` | every 3 minutes | Finds new space TFRs, renders their maps and posts them. `TFRMONITOR_DRY_RUN=1 php tfrmonitor.php [notam_id ...]` processes without saving, rendering or posting. |
 | `45th_weather.php` | every 30 minutes | Scrapes the 45th Weather Squadron launch forecasts and reports changes tied to launches |
-| `rocketlaunchlivescraper.php` | every 6 hours | Pulls upcoming launches from RocketLaunch.Live to match TFRs with launches |
+| `rocketlaunchlivescraper.php` | every 6 hours | Pulls upcoming launches from RocketLaunch.Live to match TFRs with launches. TFRs posted in the same batch on later days get "Possible backup launch opportunity for" the matched launch. |
 
 `cron/crontab.txt` is a snapshot of the live schedule (including the cleanup of old map images).
 
