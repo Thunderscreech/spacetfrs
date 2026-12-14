@@ -446,11 +446,12 @@ function rll_tweet_suffix($tweet, $launch, $limit = 300)
 		return '';
 	}
 	//The URL must not be wrapped in parentheses: Bluesky's link detection swallows the closing ")" and the link breaks
+	$p		= "\n".rll_note_prefix($launch); //"Possibly: " or "Possible backup launch opportunity for "
 	$options	= array(
-		"\nPossibly: ".rll_launch_label($launch)." - {$launch['url']}",
-		"\nPossibly: ".rll_launch_label($launch, false)." - {$launch['url']}",
-		"\nPossibly: ".rll_launch_label($launch),
-		"\nPossibly: ".rll_launch_label($launch, false),
+		$p.rll_launch_label($launch)." - {$launch['url']}",
+		$p.rll_launch_label($launch, false)." - {$launch['url']}",
+		$p.rll_launch_label($launch),
+		$p.rll_launch_label($launch, false),
 	);
 	foreach($options as $suffix)
 	{
@@ -467,6 +468,143 @@ function rll_match($conn, $start_time, $location, $end_time = null)
 	//Kept for older callers: returns "\nPossibly: ..." or false. $location is the TFR city.
 	$launch	= rll_find_launch($conn, $location, $start_time, $end_time);
 	return $launch ? "\nPossibly: ".rll_launch_label($launch)." - {$launch['url']}" : false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backup launch opportunities: rocketlaunch.live usually lists only the first launch date, but the FAA often
+// posts a batch of TFRs for the same site at once, one per backup day. A TFR with no launch match of its own
+// is marked "possible backup launch opportunity" for the launch of an earlier TFR in the same batch when ALL
+// of these hold (deliberately conservative):
+// 1. Same site: the same TFR city (first part of tfr_detail, e.g. "CAPE CANAVERAL") and the same altitude text.
+// 2. Posted together: added to tfr_list within RLL_BACKUP_POSTED_WITHIN of each other. Cancelled TFRs don't count.
+// 3. A later day: it starts 1 to RLL_BACKUP_MAX_DAYS whole days after the matched TFR, at about the same time
+//    of day (up to 1 hour of drift per day, max 4 hours; Starlink windows move ~30 min earlier each day), and
+//    its window is about as long (within 1 hour or 25%).
+// 4. The earlier TFR has its own rocketlaunch.live match. If several fit, the nearest earlier one wins.
+// The dashboard (/var/www/html/spacetfrs/lib/dashboard.php, stfr_backup_links()) applies the same rules.
+// ---------------------------------------------------------------------------------------------
+const RLL_BACKUP_POSTED_WITHIN	= 7200;
+const RLL_BACKUP_MAX_DAYS	= 7;
+
+function rll_backup_fit($anchor_start, $anchor_end, $start, $end)
+{
+	//Returns array(days after the anchor, drift in seconds) if $start/$end look like a backup day of the
+	//anchor TFR, else null. All UTC timestamps.
+	if($anchor_start === null || $start === null)
+	{
+		return null;
+	}
+	$anchor_end	= $anchor_end ?? $anchor_start;
+	$end		= $end ?? $start;
+	$offset		= $start - $anchor_start;
+	$days		= (int)round($offset / 86400);
+	if($days < 1 || $days > RLL_BACKUP_MAX_DAYS)
+	{
+		return null;
+	}
+	$drift		= abs($offset - $days * 86400);
+	if($drift > min(4, $days) * 3600)
+	{
+		return null;
+	}
+	$anchor_len	= $anchor_end - $anchor_start;
+	if(abs(($end - $start) - $anchor_len) > max(3600, 0.25 * $anchor_len))
+	{
+		return null;
+	}
+	return array($days, $drift);
+}
+
+function rll_tfr_city($tfr_detail)
+{
+	//"CAPE CANAVERAL, FL, Tuesday, ..." -> "CAPE CANAVERAL"
+	return strtoupper(trim(explode(',', (string)$tfr_detail)[0]));
+}
+
+function rll_find_backup_launch($conn, $tfr, $siblings = array(), $require_fresh = true)
+{
+	//$tfr: array('city', 'start', 'end', 'altitude', 'added_ts', 'notam', 'tfr_id'); times as UTC strings,
+	//added_ts as a Unix timestamp. $siblings: TFRs from the same run that may not be in tfr_list (dry run),
+	//same keys plus 'launch' (their rll_find_launch() result). Returns the earlier TFR's launch with
+	//'backup' => true and 'backup_of' (that TFR's NOTAM and start), or null.
+	$city	= strtoupper(trim((string)$tfr['city']));
+	$start	= rll_utc_ts($tfr['start']);
+	$end	= rll_utc_ts($tfr['end']) ?? $start;
+	$added	= (int)($tfr['added_ts'] ?? time());
+	if($city === '' || $start === null)
+	{
+		return null;
+	}
+
+	$anchors	= array();
+	$from		= gmdate('Y-m-d H:i:s', $start - RLL_BACKUP_MAX_DAYS * 86400 - 4 * 3600);
+	$to		= gmdate('Y-m-d H:i:s', $start - 20 * 3600);
+	$added_from	= $added - RLL_BACKUP_POSTED_WITHIN;
+	$added_to	= $added + RLL_BACKUP_POSTED_WITHIN;
+	$notam		= (string)($tfr['notam'] ?? '');
+	$tfr_id		= (int)($tfr['tfr_id'] ?? 0);
+	$stmt	= $conn->prepare("SELECT tfr_id, notam, tfr_start_time, tfr_end_time, tfr_detail, altitude FROM tfr_list
+		WHERE deleted_early = 0 AND tfr_start_time BETWEEN ? AND ?
+		AND UNIX_TIMESTAMP(date_added) BETWEEN ? AND ? AND notam <> ? AND tfr_id <> ?");
+	$stmt->bind_param("ssiisi", $from, $to, $added_from, $added_to, $notam, $tfr_id);
+	$stmt->execute();
+	$result	= $stmt->get_result();
+	while($row = $result->fetch_assoc())
+	{
+		$anchors[]	= array('city' => rll_tfr_city($row['tfr_detail']), 'start' => $row['tfr_start_time'], 'end' => $row['tfr_end_time'],
+			'altitude' => $row['altitude'], 'notam' => $row['notam']);
+	}
+	$stmt->close();
+	foreach($siblings as $s)
+	{
+		if(abs((int)$s['added_ts'] - $added) <= RLL_BACKUP_POSTED_WITHIN && $s['notam'] !== $notam)
+		{
+			$anchors[]	= $s;
+		}
+	}
+
+	$best	= null;
+	foreach($anchors as $a)
+	{
+		if(strtoupper(trim((string)$a['city'])) !== $city || strtoupper(trim((string)$a['altitude'])) !== strtoupper(trim((string)$tfr['altitude'])))
+		{
+			continue;
+		}
+		$fit	= rll_backup_fit(rll_utc_ts($a['start']), rll_utc_ts($a['end']), $start, $end);
+		if($fit === null || ($best !== null && ($fit[0] > $best['fit'][0] || ($fit[0] == $best['fit'][0] && $fit[1] >= $best['fit'][1]))))
+		{
+			continue;
+		}
+		if(array_key_exists('launch', $a))
+		{
+			$launch	= $a['launch'];
+		} else
+		{
+			ob_start(); //Its candidate list was already logged when that TFR was posted
+			$launch	= rll_find_launch($conn, $city, $a['start'], $a['end'], $require_fresh);
+			ob_end_clean();
+		}
+		if($launch)
+		{
+			$best	= array('fit' => $fit, 'anchor' => $a, 'launch' => $launch);
+		}
+	}
+	if($best === null)
+	{
+		return null;
+	}
+
+	$launch			= $best['launch'];
+	$launch['backup']	= true;
+	$launch['backup_of']	= array('notam' => $best['anchor']['notam'], 'start' => $best['anchor']['start']);
+	$launch['why']		= "{$best['fit'][0]} day(s) after TFR {$best['anchor']['notam']} (".gmdate('Y-m-d H:i', rll_utc_ts($best['anchor']['start']))." UTC), posted with it, which matched ".rll_launch_label($launch);
+	echo "RLL backup: possible backup launch opportunity for ".rll_launch_label($launch)." ({$launch['why']})\n";
+	return $launch;
+}
+
+function rll_note_prefix($launch)
+{
+	return !empty($launch['backup']) ? "Possible backup launch opportunity for " : "Possibly: ";
 }
 
 function gpt_query($working_text)
@@ -1079,17 +1217,32 @@ function pushbullet($msg)
 }
 
 
-function attempt_to_match_launch($conn, $tfr_from, $tfr_to, $location)
+function attempt_to_match_launch($conn, $tfr_from, $tfr_to, $location, $tfr_id = null)
 {
-	//Used by render_tfr_image.php. $tfr_from/$tfr_to are UTC datetimes from tfr_list; $location is tfr_detail
-	//("CAPE CANAVERAL, FL, Friday, ..."), whose first part is the TFR city.
+	//Used by render_tfr_image.php and the dashboard's render_card.php. $tfr_from/$tfr_to are UTC datetimes from
+	//tfr_list; $location is tfr_detail ("CAPE CANAVERAL, FL, Friday, ..."), whose first part is the TFR city.
+	//Returns array(label, url, note prefix) or false. With $tfr_id, a TFR with no match of its own can be a
+	//possible backup launch opportunity (rll_find_backup_launch()); the prefix then says so.
 	$city	= trim(explode(',', (string)$location)[0]);
 	$launch	= rll_find_launch($conn, $city, $tfr_from, $tfr_to);
+	if(!$launch && $tfr_id)
+	{
+		$stmt	= $conn->prepare("SELECT notam, altitude, UNIX_TIMESTAMP(date_added) AS added_ts, deleted_early FROM tfr_list WHERE tfr_id = ?");
+		$stmt->bind_param("i", $tfr_id);
+		$stmt->execute();
+		$row	= $stmt->get_result()->fetch_assoc();
+		$stmt->close();
+		if($row && !$row['deleted_early'])
+		{
+			$launch	= rll_find_backup_launch($conn, array('city' => $city, 'start' => $tfr_from, 'end' => $tfr_to,
+				'altitude' => $row['altitude'], 'added_ts' => $row['added_ts'], 'notam' => $row['notam'], 'tfr_id' => $tfr_id));
+		}
+	}
 	if(!$launch)
 	{
 		return false;
 	}
-	return array(rll_launch_label($launch), $launch['url']);
+	return array(rll_launch_label($launch), $launch['url'], rll_note_prefix($launch));
 }
 
 function location_data($conn, $tfr_detail, $altitude)

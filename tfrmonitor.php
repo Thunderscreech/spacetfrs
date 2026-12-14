@@ -75,6 +75,26 @@ if($dry_run)
 	}, 1);
 }
 
+//Fetch every new TFR's XML first and process them in start-time order. Backup TFRs are matched to an earlier
+//TFR in the same batch (rll_find_backup_launch()), so that earlier one must be recorded first.
+$prefetched	= array();
+foreach($tfr_list as $notam)
+{
+	$xml	= get_faa_content("https://tfr.faa.gov/download/detail_".str_replace("/", "_", $notam['notam_id']).".xml");
+	if(strlen((string)$xml) > 20 && stripos($xml, '<!DOCTYPE') === false)
+	{
+		$prefetched[$notam['notam_id']]	= $xml;
+	}
+}
+usort($tfr_list, function($a, $b) use ($prefetched)
+{
+	//Unreadable XML sorts last; xml_tfr() fetches it again and alerts if it still fails
+	$sa	= isset($prefetched[$a['notam_id']]) ? (string)xml_get_start_time($prefetched[$a['notam_id']]) : '9999';
+	$sb	= isset($prefetched[$b['notam_id']]) ? (string)xml_get_start_time($prefetched[$b['notam_id']]) : '9999';
+	return strcmp($sa, $sb);
+});
+$run_tfrs	= array(); //TFRs handled in this run, for backup matching in a dry run (whose DB rows are rolled back)
+
 //Each TFR is processed on its own. A failure on one (bad XML, a DB error, an odd character in a name)
 //must not stop the others, and must not fail silently: it gets an alert and is retried on the next run.
 foreach($tfr_list as $notam)
@@ -86,7 +106,7 @@ foreach($tfr_list as $notam)
 
 	try
 	{
-		xml_tfr($notam_id);
+		xml_tfr($notam_id, $prefetched[$notam_id] ?? null);
 	} catch(Throwable $e)
 	{
 		if($dry_run)
@@ -190,11 +210,12 @@ function tfr_location_row($conn, $city)
 //
 //}
 
-function xml_tfr($notam_id)
+function xml_tfr($notam_id, $xml = null)
 {
 	//This function will populate the database with a new TFR or error out to Discord
+	//$xml: the TFR's XML if the caller already downloaded it
 
-	global $conn, $dry_run;
+	global $conn, $dry_run, $run_tfrs;
 
 	//Re-check right before doing anything: guards against a TFR being recorded between
 	//get_new_tfrs() and now (e.g. by a previous run that was still finishing)
@@ -210,8 +231,11 @@ function xml_tfr($notam_id)
 
 //	$tfr_url_xml	= str_replace('.html','.xml',$tfr_url);
 	$tfr_url_xml = "https://tfr.faa.gov/download/detail_" . str_replace("/", "_", $notam_id) . ".xml";
-	echo "Getting XML\n";
-	$xml = get_faa_content($tfr_url_xml);
+	if($xml === null)
+	{
+		echo "Getting XML\n";
+		$xml = get_faa_content($tfr_url_xml);
+	}
 
 	if(strlen($xml) <= 20 || stripos($xml, '<!DOCTYPE') !== false)
 	{
@@ -261,6 +285,24 @@ function xml_tfr($notam_id)
 	$tfr_type		= "SPACE OPERATIONS"; //Hard coded for now 
 	$map_string	= xml_build_map_string($conn, $xml);
 	$rll_launch	= rll_find_launch($conn, $city, $start_time, $end_time); //Which rocketlaunch.live launch is this TFR probably for?
+	//No launch of its own: is it a backup day for a launch matched by another TFR posted with it?
+	//A dry run replaying a recorded NOTAM uses the time it was really added, so it finds the TFRs posted with it.
+	$added_ts	= time();
+	if($dry_run)
+	{
+		$stmt	= $conn->prepare("SELECT UNIX_TIMESTAMP(date_added) FROM tfr_list WHERE notam = ? ORDER BY tfr_id DESC LIMIT 1");
+		$stmt->bind_param("s", $notam_id);
+		$stmt->execute();
+		$added_ts	= (int)($stmt->get_result()->fetch_row()[0] ?? time());
+		$stmt->close();
+	}
+	$this_tfr	= array('city' => $city, 'start' => $start_time, 'end' => $end_time, 'altitude' => $altitude, 'added_ts' => $added_ts, 'notam' => $notam_id);
+	if(!$rll_launch)
+	{
+		$rll_launch	= rll_find_backup_launch($conn, $this_tfr, $dry_run ? $run_tfrs : array());
+	}
+	$this_tfr['launch']	= (!$rll_launch || !empty($rll_launch['backup'])) ? null : $rll_launch;
+	$run_tfrs[]	= $this_tfr;
 	$uniquekey	= xml_uniquekey($xml);
 	$aux_capsule	= xml_capsule_secondary($xml); //Check for some text in the NOTAM related to spacecraft recovery that sometimes appears
 
